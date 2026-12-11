@@ -1,4 +1,20 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import {
+  loadLocalDb,
+  localCreateExpense,
+  localCreateMenuItem,
+  localDeleteExpense,
+  localDeleteMenuItem,
+  localMarkCourseReady,
+  localPayOrder,
+  localPlaceOrder,
+  localReopenTicket,
+  localResetDb,
+  localServeTicket,
+  localUpdateExpense,
+  localUpdateMenuItem,
+  localUpdateOrder,
+} from '../utils/localEngine.js';
 
 const RestaurantContext = createContext(null);
 
@@ -16,6 +32,7 @@ export function RestaurantProvider({ children }) {
   const [toasts, setToasts] = useState([]);
   const [latestTicketEvent, setLatestTicketEvent] = useState(null);
   const channelRef = useRef(null);
+  const modeRef = useRef('detecting'); // 'api' | 'local'
 
   const pushToast = useCallback((message, type = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -25,23 +42,40 @@ export function RestaurantProvider({ children }) {
     }, 3400);
   }, []);
 
+  const fetchServerState = useCallback(async () => {
+    const res = await fetch('/api/state');
+    const ctype = res.headers.get('content-type') || '';
+    if (!res.ok || !ctype.includes('application/json')) {
+      throw new Error('Backend API not available');
+    }
+    const data = await res.json();
+    if (!Array.isArray(data?.menu) || !Array.isArray(data?.tables)) {
+      throw new Error('Invalid API payload');
+    }
+    return data;
+  }, []);
+
   const refreshState = useCallback(async () => {
     try {
-      const res = await fetch('/api/state');
-      if (!res.ok) throw new Error('Failed to fetch state');
-      const data = await res.json();
+      if (modeRef.current === 'local') {
+        setState(loadLocalDb());
+        return;
+      }
+      const data = await fetchServerState();
+      modeRef.current = 'api';
       setState(data);
-    } catch (err) {
-      console.error(err);
+    } catch {
+      modeRef.current = 'local';
+      setState(loadLocalDb());
+      setConnected(true);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fetchServerState]);
 
   useEffect(() => {
-    refreshState();
+    let es = null;
 
-    // Cross-tab BroadcastChannel backup
     if (typeof BroadcastChannel !== 'undefined') {
       channelRef.current = new BroadcastChannel('dawat-on-plate-sync');
       channelRef.current.onmessage = (evt) => {
@@ -54,178 +88,263 @@ export function RestaurantProvider({ children }) {
       };
     }
 
-    // Server-Sent Events for live multi-tab & multi-device sync
-    const es = new EventSource('/api/events');
-    es.addEventListener('connected', () => {
-      setConnected(true);
-    });
-    es.addEventListener('state_updated', (e) => {
-      try {
-        const parsed = JSON.parse(e.data);
-        if (parsed.state) {
-          setState(parsed.state);
+    const onStorage = (e) => {
+      if (e.key === 'dawat_on_plate_db_v1' && e.newValue && modeRef.current === 'local') {
+        try {
+          setState(JSON.parse(e.newValue));
+        } catch {
+          // ignore
         }
-      } catch {
-        refreshState();
       }
-    });
-    es.addEventListener('new_kitchen_ticket', (e) => {
-      try {
-        const parsed = JSON.parse(e.data);
-        if (parsed.state) {
-          setState(parsed.state);
-        }
-        setLatestTicketEvent({
-          ticketId: parsed.ticketId,
-          tableId: parsed.tableId,
-          token: parsed.token,
-          ts: Date.now(),
-        });
-      } catch {
-        refreshState();
-      }
-    });
-    es.onerror = () => {
-      setConnected(false);
     };
+    window.addEventListener('storage', onStorage);
+
+    (async () => {
+      try {
+        const data = await fetchServerState();
+        modeRef.current = 'api';
+        setState(data);
+        setLoading(false);
+
+        es = new EventSource('/api/events');
+        es.addEventListener('connected', () => setConnected(true));
+        es.addEventListener('state_updated', (e) => {
+          try {
+            const parsed = JSON.parse(e.data);
+            if (parsed.state) setState(parsed.state);
+          } catch {
+            refreshState();
+          }
+        });
+        es.addEventListener('new_kitchen_ticket', (e) => {
+          try {
+            const parsed = JSON.parse(e.data);
+            if (parsed.state) setState(parsed.state);
+            setLatestTicketEvent({
+              ticketId: parsed.ticketId,
+              tableId: parsed.tableId,
+              token: parsed.token,
+              ts: Date.now(),
+            });
+          } catch {
+            refreshState();
+          }
+        });
+        es.onerror = () => setConnected(false);
+      } catch {
+        modeRef.current = 'local';
+        setState(loadLocalDb());
+        setConnected(true);
+        setLoading(false);
+      }
+    })();
 
     return () => {
-      es.close();
+      es?.close();
       channelRef.current?.close();
+      window.removeEventListener('storage', onStorage);
     };
-  }, [refreshState]);
+  }, [fetchServerState, refreshState]);
 
-  const apiCall = useCallback(
-    async (url, options = {}, broadcastType = 'state_updated') => {
-      const res = await fetch(url, {
-        headers: { 'Content-Type': 'application/json' },
-        ...options,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = data.error || 'Request failed';
-        pushToast(msg, 'error');
-        throw new Error(msg);
-      }
-      await refreshState();
-      try {
-        const latestRes = await fetch('/api/state');
-        if (latestRes.ok) {
-          const latestState = await latestRes.json();
+  const runMutation = useCallback(
+    async ({ url, method = 'POST', body, localFn, broadcastType = 'state_updated' }) => {
+      if (modeRef.current !== 'local') {
+        try {
+          const res = await fetch(url, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+          });
+          const ctype = res.headers.get('content-type') || '';
+          if (!ctype.includes('application/json')) {
+            throw new Error('Non-JSON response');
+          }
+          const data = await res.json();
+          if (!res.ok) {
+            const msg = data.error || 'Request failed';
+            pushToast(msg, 'error');
+            throw new Error(msg);
+          }
+          const latestState = await fetchServerState();
           setState(latestState);
           channelRef.current?.postMessage({ type: broadcastType, state: latestState });
+          return data;
+        } catch (err) {
+          if (err.message && modeRef.current === 'api' && !err.message.includes('Non-JSON') && !err.message.includes('fetch')) {
+            throw err;
+          }
+          modeRef.current = 'local';
         }
-      } catch {
-        // ignore
       }
-      return data;
+
+      try {
+        const { db, result } = localFn();
+        setState({ ...db });
+        channelRef.current?.postMessage({
+          type: broadcastType,
+          state: db,
+          tableId: result?.ticket?.tableId,
+          token: result?.ticket?.token,
+          ticketId: result?.ticket?.id,
+        });
+        if (broadcastType === 'new_kitchen_ticket' && result?.ticket) {
+          setLatestTicketEvent({
+            ticketId: result.ticket.id,
+            tableId: result.ticket.tableId,
+            token: result.ticket.token,
+            ts: Date.now(),
+          });
+        }
+        return result;
+      } catch (err) {
+        pushToast(err.message || 'Action failed', 'error');
+        throw err;
+      }
     },
-    [pushToast, refreshState]
+    [fetchServerState, pushToast]
   );
 
   const placeOrder = useCallback(
-    async (payload) => {
-      const res = await apiCall(
-        '/api/orders',
-        { method: 'POST', body: JSON.stringify(payload) },
-        'new_kitchen_ticket'
-      );
-      return res;
-    },
-    [apiCall]
+    (payload) =>
+      runMutation({
+        url: '/api/orders',
+        method: 'POST',
+        body: payload,
+        localFn: () => localPlaceOrder(payload),
+        broadcastType: 'new_kitchen_ticket',
+      }),
+    [runMutation]
   );
 
   const updateOrder = useCallback(
-    async (orderId, payload) => {
-      return apiCall(`/api/orders/${orderId}`, {
+    (orderId, payload) =>
+      runMutation({
+        url: `/api/orders/${orderId}`,
         method: 'PATCH',
-        body: JSON.stringify(payload),
-      });
-    },
-    [apiCall]
+        body: payload,
+        localFn: () => localUpdateOrder(orderId, payload),
+      }),
+    [runMutation]
   );
 
   const payOrder = useCallback(
-    async (orderId, paymentMode) => {
-      return apiCall(`/api/orders/${orderId}/pay`, {
+    (orderId, paymentMode) =>
+      runMutation({
+        url: `/api/orders/${orderId}/pay`,
         method: 'POST',
-        body: JSON.stringify({ paymentMode }),
-      });
-    },
-    [apiCall]
+        body: { paymentMode },
+        localFn: () => localPayOrder(orderId, paymentMode),
+      }),
+    [runMutation]
   );
 
   const markCourseReady = useCallback(
-    async (ticketId, course, ready = true) => {
-      return apiCall(`/api/kitchen/${ticketId}/course`, {
+    (ticketId, course, ready = true) =>
+      runMutation({
+        url: `/api/kitchen/${ticketId}/course`,
         method: 'PATCH',
-        body: JSON.stringify({ course, ready }),
-      });
-    },
-    [apiCall]
+        body: { course, ready },
+        localFn: () => localMarkCourseReady(ticketId, course, ready),
+      }),
+    [runMutation]
   );
 
   const serveTicket = useCallback(
-    async (ticketId) => {
-      return apiCall(`/api/kitchen/${ticketId}/serve`, { method: 'POST' });
-    },
-    [apiCall]
+    (ticketId) =>
+      runMutation({
+        url: `/api/kitchen/${ticketId}/serve`,
+        method: 'POST',
+        localFn: () => localServeTicket(ticketId),
+      }),
+    [runMutation]
   );
 
   const reopenTicket = useCallback(
-    async (ticketId) => {
-      return apiCall(`/api/kitchen/${ticketId}/reopen`, { method: 'POST' });
-    },
-    [apiCall]
+    (ticketId) =>
+      runMutation({
+        url: `/api/kitchen/${ticketId}/reopen`,
+        method: 'POST',
+        localFn: () => localReopenTicket(ticketId),
+      }),
+    [runMutation]
   );
 
   const createMenuItem = useCallback(
-    async (payload) => {
-      return apiCall('/api/menu', { method: 'POST', body: JSON.stringify(payload) });
-    },
-    [apiCall]
+    (payload) =>
+      runMutation({
+        url: '/api/menu',
+        method: 'POST',
+        body: payload,
+        localFn: () => localCreateMenuItem(payload),
+      }),
+    [runMutation]
   );
 
   const updateMenuItem = useCallback(
-    async (id, payload) => {
-      return apiCall(`/api/menu/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
-    },
-    [apiCall]
+    (id, payload) =>
+      runMutation({
+        url: `/api/menu/${id}`,
+        method: 'PATCH',
+        body: payload,
+        localFn: () => localUpdateMenuItem(id, payload),
+      }),
+    [runMutation]
   );
 
   const deleteMenuItem = useCallback(
-    async (id) => {
-      return apiCall(`/api/menu/${id}`, { method: 'DELETE' });
-    },
-    [apiCall]
+    (id) =>
+      runMutation({
+        url: `/api/menu/${id}`,
+        method: 'DELETE',
+        localFn: () => localDeleteMenuItem(id),
+      }),
+    [runMutation]
   );
 
   const createExpense = useCallback(
-    async (payload) => {
-      return apiCall('/api/expenses', { method: 'POST', body: JSON.stringify(payload) });
-    },
-    [apiCall]
+    (payload) =>
+      runMutation({
+        url: '/api/expenses',
+        method: 'POST',
+        body: payload,
+        localFn: () => localCreateExpense(payload),
+      }),
+    [runMutation]
   );
 
   const updateExpense = useCallback(
-    async (id, payload) => {
-      return apiCall(`/api/expenses/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
-    },
-    [apiCall]
+    (id, payload) =>
+      runMutation({
+        url: `/api/expenses/${id}`,
+        method: 'PATCH',
+        body: payload,
+        localFn: () => localUpdateExpense(id, payload),
+      }),
+    [runMutation]
   );
 
   const deleteExpense = useCallback(
-    async (id) => {
-      return apiCall(`/api/expenses/${id}`, { method: 'DELETE' });
-    },
-    [apiCall]
+    (id) =>
+      runMutation({
+        url: `/api/expenses/${id}`,
+        method: 'DELETE',
+        localFn: () => localDeleteExpense(id),
+      }),
+    [runMutation]
   );
 
   const resetDemo = useCallback(async () => {
-    const res = await apiCall('/api/reset', { method: 'POST' });
+    const res = await runMutation({
+      url: '/api/reset',
+      method: 'POST',
+      localFn: () => {
+        const db = localResetDb();
+        return { db, result: db };
+      },
+    });
     pushToast('Demo data restored to fresh defaults.');
     return res;
-  }, [apiCall, pushToast]);
+  }, [pushToast, runMutation]);
 
   return (
     <RestaurantContext.Provider
